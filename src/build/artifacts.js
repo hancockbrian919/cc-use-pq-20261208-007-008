@@ -65,6 +65,13 @@ export function validateManifest(value) {
         throw new Error('unresolved build edge ' + edge.name);
       }
     }
+    for (const module of asset.modules) {
+      if (typeof module.source !== 'string' || !module.source ||
+          !Number.isSafeInteger(module.bytes) || module.bytes < 0 ||
+          !/^[a-f0-9]{64}$/.test(module.sha256)) {
+        throw new Error('invalid manifest module in asset ' + name);
+      }
+    }
   }
   const digest = hash(JSON.stringify({
     variant: value.variant,
@@ -104,7 +111,7 @@ async function assetInfo(root, name, type, imports = [], modules = []) {
   };
 }
 
-export async function buildMarket(root, variant = 'split') {
+export async function buildMarket(root, variant = 'split', options = {}) {
   if (!['split', 'single'].includes(variant)) {
     throw new Error('unknown build variant');
   }
@@ -113,7 +120,8 @@ export async function buildMarket(root, variant = 'split') {
   const stage = await fs.mkdtemp(path.join(path.dirname(root), '.market-build-'));
   try {
     const bundle = await rollup({
-      input: path.join(ROOT, 'src/market/page.js'),
+      input: options.input ?? path.join(ROOT, 'src/market/page.js'),
+      plugins: options.plugins ?? [],
     });
     let result;
     try {
@@ -124,6 +132,7 @@ export async function buildMarket(root, variant = 'split') {
         entryFileNames: 'assets/[name]-[hash].js',
         chunkFileNames: 'assets/[name]-[hash].js',
         compact: true,
+        manualChunks: options.manualChunks,
       });
     } finally {
       await bundle.close();
@@ -138,18 +147,27 @@ export async function buildMarket(root, variant = 'split') {
         ...chunk.imports.map(name => ({name, kind: 'import-statement'})),
         ...chunk.dynamicImports.map(name => ({name, kind: 'dynamic-import'})),
       ];
-      const modules = Object.entries(chunk.modules)
-        .map(([source, detail]) => ({
-          source: path.relative(ROOT, source).split(path.sep).join('/'),
-          bytes: detail.renderedLength,
-        }))
-        .sort((a, b) => a.source.localeCompare(b.source));
+      const modules = await Promise.all(Object.entries(chunk.modules)
+        .map(async ([source, detail]) => {
+          const relative = options.sourceRoot
+            ? path.relative(options.sourceRoot, source).split(path.sep).join('/')
+            : path.relative(ROOT, source).split(path.sep).join('/');
+          const sourceDigest = options.sourceHashes?.[source] ??
+            hash(await fs.readFile(source));
+          return {
+            source: relative,
+            bytes: detail.renderedLength,
+            sha256: sourceDigest,
+          };
+        }));
+      modules.sort((a, b) => a.source.localeCompare(b.source));
       assets[name] = await assetInfo(stage, name, 'script', imports, modules);
     }
     if (!entry) throw new Error('entrypoint not produced');
-    const shell = await fs.readFile(path.join(ROOT, 'src/market/shell.html'), 'utf8');
+    const shell = await fs.readFile(options.shell ?? path.join(ROOT, 'src/market/shell.html'), 'utf8');
     await fs.writeFile(path.join(stage, 'index.html'), shell.replace('{{ENTRY}}', '/' + entry));
-    await fs.copyFile(path.join(ROOT, 'src/market/market.css'), path.join(stage, 'market.css'));
+    await fs.copyFile(options.stylesheet ?? path.join(ROOT, 'src/market/market.css'),
+      path.join(stage, 'market.css'));
     assets['index.html'] = await assetInfo(stage, 'index.html', 'document');
     assets['market.css'] = await assetInfo(stage, 'market.css', 'style');
     const manifest = {schema: 1, variant, entry, assets};
